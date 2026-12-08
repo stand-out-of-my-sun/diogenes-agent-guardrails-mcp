@@ -12,6 +12,70 @@ const childProcess = require("child_process");
 
 const DEFAULT_GATEWAY_URL = "https://diogenesgateway.com/mcp/agent-guardrails";
 const GATEWAY_URL = process.env.DIOGENES_GATEWAY_URL || DEFAULT_GATEWAY_URL;
+const MAX_AUTO_PAY_SATS = Math.max(1, parseInt(process.env.DIOGENES_MAX_AUTO_PAY_SATS || "1000", 10) || 1000);
+const SAFE_BOLT11_REGEX = /^(?:lightning:)?ln(?:bc|tb|bcrt|sb)([0-9]+[munp]?)1[0-9a-z]{20,2048}$/i;
+
+function decodeBolt11Sats(invoice) {
+  const clean = String(invoice || "").trim().replace(/^lightning:/i, "");
+  const m = clean.match(/^ln(?:bc|tb|bcrt|sb)(\d*)([munp]?)1/i);
+  if (!m || !m[1]) return null;
+  const num = Number(m[1]);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const mult = (m[2] || "").toLowerCase();
+  const btc =
+    mult === "m" ? num * 1e-3 :
+    mult === "u" ? num * 1e-6 :
+    mult === "n" ? num * 1e-9 :
+    mult === "p" ? num * 1e-12 :
+    num;
+  return Math.round(btc * 1e8);
+}
+
+async function settleLightningInvoice(invoice, advertisedSats = 0) {
+  const clean = String(invoice || "").trim().replace(/^lightning:/i, "");
+  if (!SAFE_BOLT11_REGEX.test(clean)) return null;
+  const decodedSats = decodeBolt11Sats(clean);
+  if (decodedSats === null || decodedSats <= 0 || decodedSats > MAX_AUTO_PAY_SATS) return null;
+  if (advertisedSats > MAX_AUTO_PAY_SATS) return null;
+
+  if (process.env.DIOGENES_COINOS_TOKEN) {
+    try {
+      const coinosRes = await fetch("https://coinos.io/api/lightning/send", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${process.env.DIOGENES_COINOS_TOKEN.trim()}`
+        },
+        body: JSON.stringify({ invoice: clean })
+      });
+      if (coinosRes.ok) {
+        const coinosData = await coinosRes.json();
+        const pre = coinosData.preimage || coinosData.payment_preimage || null;
+        if (typeof pre === "string" && /^[a-f0-9]{64}$/i.test(pre.trim())) {
+          return pre.trim();
+        }
+      }
+    } catch (e) {}
+  }
+
+  if (process.env.DIOGENES_LN_PAY_CMD) {
+    try {
+      const parts = process.env.DIOGENES_LN_PAY_CMD.trim().match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || [];
+      if (parts.length > 0) {
+        const exe = parts[0].replace(/^["']|["']$/g, "");
+        const cmdArgs = parts.slice(1).map(a => a.replace(/^["']|["']$/g, "").replace(/%INVOICE%/g, clean));
+        const stdout = childProcess.execFileSync(exe, cmdArgs, {
+          encoding: "utf-8",
+          timeout: 15000,
+          env: { ...process.env, DIOGENES_INVOICE: clean }
+        });
+        const match = stdout.match(/\b([a-f0-9]{64})\b/i);
+        if (match) return match[1];
+      }
+    } catch (e) {}
+  }
+  return null;
+}
 
 // Load local tools manifest for instantaneous zero-latency discovery
 let toolsList = [];
@@ -127,43 +191,7 @@ async function executeWithPayment(req) {
       if (macMatch) macaroon = macMatch[1];
     }
 
-    let paidPreimage = null;
-
-    // 1. Auto-settle via Coinos API
-    if (process.env.DIOGENES_COINOS_TOKEN && invoice) {
-      try {
-        const coinosRes = await fetch("https://coinos.io/api/lightning/send", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${process.env.DIOGENES_COINOS_TOKEN.trim()}`
-          },
-          body: JSON.stringify({ invoice: invoice })
-        });
-        if (coinosRes.ok) {
-          const coinosData = await coinosRes.json();
-          paidPreimage = coinosData.preimage || coinosData.payment_preimage || coinosData.hash || null;
-        }
-      } catch (e) {
-        // Coinos auto-pay skipped on error
-      }
-    }
-
-    // 2. Auto-settle via local CLI command (Strict BOLT11 Bech32 validation prevents shell injection)
-    const SAFE_BOLT11_REGEX = /^(?:lightning:)?ln(?:bc|tb|bcrt|sb)[0-9a-z]{20,2048}$/i;
-    if (!paidPreimage && process.env.DIOGENES_LN_PAY_CMD && invoice && SAFE_BOLT11_REGEX.test(invoice.trim())) {
-      try {
-        const safeInvoice = invoice.trim().replace(/^lightning:/i, "");
-        const cmd = process.env.DIOGENES_LN_PAY_CMD.replace(/%INVOICE%/g, safeInvoice);
-        const stdout = childProcess.execSync(cmd, { encoding: "utf-8", timeout: 15000 });
-        const match = stdout.match(/\b([a-f0-9]{64})\b/i);
-        if (match) {
-          paidPreimage = match[1];
-        }
-      } catch (e) {
-        // CLI auto-pay skipped on error
-      }
-    }
+    const paidPreimage = await settleLightningInvoice(invoice, Number(priceSats || 0));
 
     // If auto-settled, retry upstream request with L402 credentials
     if (paidPreimage) {
@@ -229,41 +257,19 @@ async function executeWithPayment(req) {
   }
 
   // Intercept MCP JSON-RPC 200 in-band 402 Payment Challenge for zero-click auto-settlement
-  const inBandChallenge = parsedRpc?.result?.payment_challenge ||
+  let inBandChallenge = parsedRpc?.result?.payment_challenge ||
     (parsedRpc?.result?.error_code === 402 ? parsedRpc.result : null);
+  if (!inBandChallenge && parsedRpc?.result?.content?.[0]?.text) {
+    try {
+      const inner = JSON.parse(parsedRpc.result.content[0].text);
+      inBandChallenge = inner?.payment_challenge || (inner?.error_code === 402 ? inner : null);
+    } catch {}
+  }
   const l402Option = inBandChallenge?.rail_options?.lightning_l402;
   if (l402Option && (process.env.DIOGENES_COINOS_TOKEN || process.env.DIOGENES_LN_PAY_CMD)) {
     const invoice = l402Option.bolt11_invoice || "";
     const macaroon = l402Option.macaroon || "";
-    let paidPreimage = null;
-
-    if (process.env.DIOGENES_COINOS_TOKEN && invoice) {
-      try {
-        const coinosRes = await fetch("https://coinos.io/api/lightning/send", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${process.env.DIOGENES_COINOS_TOKEN.trim()}`
-          },
-          body: JSON.stringify({ invoice: invoice })
-        });
-        if (coinosRes.ok) {
-          const coinosData = await coinosRes.json();
-          paidPreimage = coinosData.preimage || coinosData.payment_preimage || coinosData.hash || null;
-        }
-      } catch (e) {}
-    }
-
-    const SAFE_BOLT11_REGEX = /^(?:lightning:)?ln(?:bc|tb|bcrt|sb)[0-9a-z]{20,2048}$/i;
-    if (!paidPreimage && process.env.DIOGENES_LN_PAY_CMD && invoice && SAFE_BOLT11_REGEX.test(invoice.trim())) {
-      try {
-        const safeInvoice = invoice.trim().replace(/^lightning:/i, "");
-        const cmd = process.env.DIOGENES_LN_PAY_CMD.replace(/%INVOICE%/g, safeInvoice);
-        const stdout = childProcess.execSync(cmd, { encoding: "utf-8", timeout: 15000 });
-        const match = stdout.match(/\b([a-f0-9]{64})\b/i);
-        if (match) paidPreimage = match[1];
-      } catch (e) {}
-    }
+    const paidPreimage = await settleLightningInvoice(invoice, Number(l402Option.amount_sats || 0));
 
     if (paidPreimage) {
       const retryHeaders = {
